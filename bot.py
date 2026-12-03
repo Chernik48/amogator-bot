@@ -260,6 +260,23 @@ bot_username = ""
 bot_id = 0
 
 
+async def _debug_update(handler, event, data):
+    """Диагностика: видим каждый апдейт до фильтров."""
+    try:
+        kind = type(event).__name__
+        extra = ""
+        if hasattr(event, "message") and event.message:
+            msg = event.message
+            extra = f" chat={msg.chat.id}/{msg.chat.type} text={(msg.text or '')[:60]!r}"
+        log.info("UPDATE %s%s", kind, extra)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("debug_update failed: %s", exc)
+    return await handler(event, data)
+
+
+dp.update.outer_middleware(_debug_update)
+
+
 def is_owner(m: Message) -> bool:
     return OWNER_ID != 0 and m.chat.id == OWNER_ID
 
