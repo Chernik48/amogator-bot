@@ -762,12 +762,29 @@ async def main() -> None:
         raise SystemExit("Не задан TELEGRAM_BOT_TOKEN")
     if not AI_KEY:
         raise SystemExit("Не задан AI_API_KEY")
-    me = await bot.get_me()
+    # Ждём сеть (на Railway бывают краткие обрывы при старте)
+    me = None
+    for attempt in range(1, 11):
+        try:
+            me = await bot.get_me()
+            break
+        except Exception as exc:  # noqa: BLE001
+            log.warning("get_me попытка %d не удалась: %s", attempt, exc)
+            await asyncio.sleep(min(attempt * 3, 20))
+    if me is None:
+        raise SystemExit("Не удалось подключиться к Telegram после 10 попыток")
+
     bot_username = me.username or ""
     bot_id = me.id
     KB = load_kb()
     log.info("Бот @%s запущен", bot_username)
-    await dp.start_polling(bot)
+
+    while True:
+        try:
+            await dp.start_polling(bot)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Polling упал, перезапуск через 10 сек: %s", exc)
+            await asyncio.sleep(10)
 
 
 if __name__ == "__main__":
