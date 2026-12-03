@@ -260,21 +260,6 @@ bot_username = ""
 bot_id = 0
 
 
-async def _debug_update(handler, event, data):
-    """Диагностика: видим каждый апдейт до фильтров."""
-    try:
-        kind = type(event).__name__
-        extra = ""
-        if hasattr(event, "message") and event.message:
-            msg = event.message
-            extra = f" chat={msg.chat.id}/{msg.chat.type} text={(msg.text or '')[:60]!r}"
-        log.info("UPDATE %s%s", kind, extra)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("debug_update failed: %s", exc)
-    return await handler(event, data)
-
-
-dp.update.outer_middleware(_debug_update)
 
 
 def is_owner(m: Message) -> bool:
@@ -653,9 +638,20 @@ async def handle_document(m: Message) -> None:
 
 @dp.message()
 async def handle_client(m: Message) -> None:
-    log.info("Входящее: chat=%s type=%s from=%s text=%r",
-             m.chat.id, m.chat.type,
-             m.from_user.id if m.from_user else "?", (m.text or "")[:80])
+    log.info("ВХОД: chat=%s type=%s text=%r",
+             m.chat.id, m.chat.type, (m.text or "")[:80])
+    try:
+        await _process(m)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("ОШИБКА обработки: %s", exc)
+        try:
+            await m.answer("Извините, произошла ошибка. Уже передал специалисту.")
+            await notify_owner(m.chat.id, f"[ОШИБКА] {m.text or ''}: {exc}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _process(m: Message) -> None:
     if not should_answer(m):
         return
     # Пауза: бот молчит, пока владелец не включит /start
