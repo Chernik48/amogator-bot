@@ -16,7 +16,10 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
+from dotenv import load_dotenv
 from openai import AsyncOpenAI
+
+load_dotenv()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,11 +38,13 @@ KB_DIR = Path(os.getenv("KB_DIR", "knowledge_base"))
 STATE_FILE = Path(os.getenv("STATE_FILE", "storage/pending.json"))
 
 SYSTEM_PROMPT = (
-    "Ты — ассистент компании, которая внедряет и автоматизирует AmoCRM. "
+    "Ты — специалист поддержки компании, которая внедряет и автоматизирует AmoCRM. "
     "Отвечай на русском языке кратко, дружелюбно и по делу. "
-    "Отвечай ТОЛЬКО на основе переданных материалов из базы знаний. "
+    "Отвечай ТОЛЬКО на основе переданных материалов. "
     "Если в материалах нет точного ответа — верни ровно одно слово: НЕ_ЗНАЮ. "
-    "Не выдумывай цены, сроки и контакты. Не упоминай, что ты ИИ."
+    "Не выдумывай цены, сроки, ссылки и контакты. "
+    "Не упоминай «базу знаний», «материалы», «переданные данные» и то, что ты ИИ. "
+    "Говори от лица компании простыми словами, как живой сотрудник."
 )
 
 STOP = {
@@ -287,19 +292,18 @@ async def get_answer(question: str) -> str | None:
     return await ask_ai(question, context)
 
 
-async def notify_owner(chat_id: int, question: str, pid: str) -> None:
+async def notify_owner(chat_id: int, question: str) -> None:
+    """Зовём владельца: присылаем вопрос клиента в личку."""
     text = (
-        "🆘 <b>Вопрос, на который я не знаю ответа</b>\n\n"
+        "🆘 <b>Не знаю ответа — нужна твоя помощь</b>\n\n"
         f"<b>Клиент:</b> <code>{chat_id}</code>\n"
         f"<b>Вопрос:</b>\n{html.escape(question)}\n\n"
-        f"Заявка: <code>{pid}</code>\n\n"
-        "Ответь <b>реплаем</b> на это сообщение — перешлю ответ клиенту.\n"
-        f"Или закрой: /close {pid}"
+        "Ответь <b>реплаем</b> на это сообщение — перешлю ответ клиенту."
     )
     try:
         sent = await bot.send_message(OWNER_ID, text, parse_mode="HTML")
         store.add({
-            "id": pid,
+            "id": uuid.uuid4().hex[:12],
             "client_chat_id": chat_id,
             "question": question,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -401,34 +405,93 @@ async def owner_message(m: Message) -> None:
         await m.answer("❌ Не удалось переслать ответ.")
 
 
+def _head(m: Message) -> str:
+    """Короткая шапка: кто и откуда пишет."""
+    user = m.from_user
+    who = ""
+    if user:
+        name = " ".join(x for x in [user.first_name, user.last_name] if x)
+        who = html.escape(name)
+        if user.username:
+            who += f" (@{user.username})"
+    chat = m.chat
+    where = html.escape(str(chat.title or chat.full_name or chat.id))
+    parts = [f"<b>От:</b> {who or 'неизвестно'}"]
+    if chat.type != "private":
+        parts.append(f"<b>Чат:</b> {where} (<code>{chat.id}</code>)")
+    else:
+        parts.append(f"<b>ID:</b> <code>{chat.id}</code>")
+    parts.append(f"<b>Время:</b> {datetime.now().strftime('%d.%m.%Y %H:%M')}")
+    return "\n".join(parts)
+
+
+async def _forward_media(m: Message, kind: str) -> None:
+    """Пересылаем владельцу фото/видео/файл/голос без лишних сущностей."""
+    if not OWNER_ID:
+        return
+    caption = (m.caption or "").strip()
+    head = f"<b>{kind}</b>\n" + _head(m)
+    if caption:
+        head += f"\n<b>Описание:</b>\n{html.escape(caption)}"
+    head += "\n\nОтветь <b>реплаем</b> — перешлю клиенту."
+    try:
+        if m.photo:
+            await bot.send_photo(OWNER_ID, photo=m.photo[-1].file_id,
+                                 caption=head[:1024], parse_mode="HTML")
+        elif m.video:
+            await bot.send_video(OWNER_ID, video=m.video.file_id,
+                                 caption=head[:1024], parse_mode="HTML")
+        elif m.animation:
+            await bot.send_animation(OWNER_ID, animation=m.animation.file_id,
+                                     caption=head[:1024], parse_mode="HTML")
+        elif m.video_note:
+            sent = await bot.send_video_note(OWNER_ID, video_note=m.video_note.file_id)
+            await bot.send_message(OWNER_ID, head, parse_mode="HTML",
+                                   reply_to_message_id=sent.message_id)
+        elif m.voice:
+            await bot.send_voice(OWNER_ID, voice=m.voice.file_id,
+                                 caption=head[:1024], parse_mode="HTML")
+        elif m.audio:
+            await bot.send_audio(OWNER_ID, audio=m.audio.file_id,
+                                 caption=head[:1024], parse_mode="HTML")
+        elif m.document:
+            await bot.send_document(OWNER_ID, document=m.document.file_id,
+                                    caption=head[:1024], parse_mode="HTML")
+        log.info("Переслал владельцу: %s от %s", kind, m.chat.id)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Не смог переслать %s: %s", kind, exc)
+
+
 @dp.message(F.photo)
 async def handle_photo(m: Message) -> None:
     if not should_answer(m):
         return
-    caption = (m.caption or "").strip()
-    pid = uuid.uuid4().hex[:12]
-    if OWNER_ID:
-        try:
-            text = (
-                f"🖼 <b>Скриншот от клиента</b>\n"
-                f"<b>Клиент:</b> <code>{m.chat.id}</code>\nЗаявка: <code>{pid}</code>"
-            )
-            if caption:
-                text += f"\n<b>Подпись:</b>\n{html.escape(caption)}"
-            text += "\n\nОтветь <b>реплаем</b> — перешлю клиенту."
-            sent = await bot.send_photo(
-                OWNER_ID, photo=m.photo[-1].file_id,
-                caption=text, parse_mode="HTML",
-            )
-            store.add({
-                "id": pid, "client_chat_id": m.chat.id,
-                "question": caption or "[скриншот]",
-                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "notify_msg_id": sent.message_id,
-            })
-        except Exception as exc:  # noqa: BLE001
-            log.exception("Не смог передать скриншот: %s", exc)
-    await m.answer("Спасибо! Скриншот получил и передал. 🙏")
+    await _forward_media(m, "🖼 СКРИНШОТ")
+    await m.answer("Спасибо! Скриншот получил и передал специалисту. 🙏")
+
+
+@dp.message(F.video | F.animation | F.video_note)
+async def handle_video(m: Message) -> None:
+    if not should_answer(m):
+        return
+    await _forward_media(m, "🎥 ВИДЕО")
+    await m.answer("Спасибо! Видео получил и передал специалисту. 🙏")
+
+
+@dp.message(F.voice | F.audio)
+async def handle_voice(m: Message) -> None:
+    if not should_answer(m):
+        return
+    await _forward_media(m, "🎤 ГОЛОСОВОЕ")
+    await m.answer("Спасибо! Получил и передал специалисту. 🙏")
+
+
+@dp.message(F.document)
+async def handle_document(m: Message) -> None:
+    if not should_answer(m):
+        return
+    await _forward_media(m, "📎 ФАЙЛ")
+    await m.answer("Спасибо! Файл получил и передал специалисту. 🙏")
 
 
 @dp.message()
@@ -444,15 +507,19 @@ async def handle_client(m: Message) -> None:
         return
 
     await bot.send_chat_action(m.chat.id, "typing")
+
+    # Пробуем ответить сами по базе знаний (AmoCRM, портал, разделы поддержки).
     answer = await get_answer(question)
     if answer:
         await m.answer(answer)
         return
 
+    # Не знаем — зовём владельца.
     await m.answer(
-        "Спасибо за вопрос! 🙏 Сейчас уточню детали и вернусь к вам с ответом."
+        "Спасибо за вопрос! 🙏 Уточню и вернусь с ответом. "
+        "Если есть скриншот или видео с ошибкой — пришлите сюда."
     )
-    await notify_owner(m.chat.id, question, uuid.uuid4().hex[:12])
+    await notify_owner(m.chat.id, question)
 
 
 # ---------------- HTTP (для Render) ----------------
