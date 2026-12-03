@@ -15,7 +15,12 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
@@ -176,22 +181,59 @@ class Pending:
     def __init__(self, path: Path):
         self.path = path
         self.items: list[dict] = []
+        self.paused_all: bool = False
+        self.paused_chats: set[int] = set()
         self._load()
 
     def _load(self) -> None:
         if self.path.exists():
             try:
-                self.items = json.loads(
-                    self.path.read_text(encoding="utf-8")
-                ).get("pending", [])
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                self.items = data.get("pending", [])
+                self.paused_all = data.get("paused_all", False)
+                self.paused_chats = set(data.get("paused_chats", []))
             except (json.JSONDecodeError, OSError):
                 self.items = []
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(
-            json.dumps({"pending": self.items}, ensure_ascii=False), encoding="utf-8"
+            json.dumps(
+                {
+                    "pending": self.items,
+                    "paused_all": self.paused_all,
+                    "paused_chats": sorted(self.paused_chats),
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
         )
+
+    # --- пауза ---
+    def pause(self, chat_id: int | None = None) -> None:
+        if chat_id is None:
+            self.paused_all = True
+        else:
+            self.paused_chats.add(chat_id)
+        self._save()
+
+    def resume(self, chat_id: int | None = None) -> None:
+        if chat_id is None:
+            self.paused_all = False
+            self.paused_chats.clear()
+        else:
+            self.paused_chats.discard(chat_id)
+        self._save()
+
+    def is_paused(self, chat_id: int) -> bool:
+        return self.paused_all or chat_id in self.paused_chats
+
+    def status_text(self) -> str:
+        if self.paused_all:
+            return "⛔ <b>ОСТАНОВЛЕН</b> (во всех чатах)"
+        if self.paused_chats:
+            return f"⏸ Пауза в чатах: {len(self.paused_chats)}"
+        return "✅ <b>Работает</b>"
 
     def add(self, entry: dict) -> None:
         self.items.append(entry)
@@ -236,14 +278,39 @@ def is_mentioned(m: Message) -> bool:
 
 
 def should_answer(m: Message) -> bool:
-    if m.chat.type not in ("group", "supergroup"):
+    """В личке и в группах отвечаем всем (privacy выключен)."""
+    return True
+
+
+# Сообщения-«пустышки», на которые не надо реагировать.
+IGNORE_PATTERNS = {
+    "ок", "окей", "ok", "ок!", "спасибо", "спс", "спасибо!", "благодарю",
+    "привет", "привет!", "здравствуйте", "здравствуйте!", "добрый день",
+    "добрый вечер", "доброе утро", "хай", "+", "-", "?", "??", "да", "нет",
+    "понял", "понял!", "понятно", "ясно", "хорошо", "супер", "класс",
+}
+
+
+def is_meaningful(m: Message) -> bool:
+    """Стоит ли вообще отвечать на это сообщение."""
+    text = (m.text or "").strip()
+    if not text:
+        return bool(m.photo or m.video or m.voice or m.document
+                    or m.video_note or m.animation)
+    low = text.lower().strip(" .,!?")
+    if low in IGNORE_PATTERNS:
+        return False
+    # сигналы проблемы/вопроса — даже в короткой фразе
+    triggers = ("не работ", "не груз", "не приход", "не пришл", "не открыв",
+                "ошибк", "ошибка", "сломал", "завис", "баг", "глюч",
+                "помоги", "помогите", "подскажи", "подскажите", "как ",
+                "где ", "почему", "что делать", "не могу", "не получает")
+    if any(t in low for t in triggers):
         return True
-    reply_to_bot = bool(
-        m.reply_to_message
-        and m.reply_to_message.from_user
-        and m.reply_to_message.from_user.id == bot_id
-    )
-    return reply_to_bot or is_mentioned(m)
+    # короткие сообщения (менее 3 слов) без вопросительного знака — не трогаем
+    if len(low.split()) < 3 and "?" not in text:
+        return False
+    return True
 
 
 def clean_question(m: Message) -> str:
@@ -313,29 +380,6 @@ async def notify_owner(chat_id: int, question: str) -> None:
         log.exception("Не смог уведомить владельца: %s", exc)
 
 
-@dp.message(CommandStart())
-async def cmd_start(m: Message) -> None:
-    if OWNER_ID == 0:
-        await m.answer(
-            f"Твой Telegram ID: <code>{m.chat.id}</code>\n\n"
-            "Добавь его в переменную OWNER_CHAT_ID на Render — и я начну "
-            "присылать тебе вопросы клиентов.",
-            parse_mode="HTML",
-        )
-        return
-    if is_owner(m):
-        await m.answer(
-            "Привет, владелец! Я отвечаю клиентам по базе знаний.\n\n"
-            "/reload — перечитать базу знаний\n"
-            "/pending — открытые вопросы\n"
-            "/close ID — закрыть заявку\n"
-            "Что не знаю — пришлю тебе; ответь реплаем, и я перешлю клиенту."
-        )
-    else:
-        await m.answer(
-            "Здравствуйте! 👋 Отвечу на вопросы про AmoCRM и нашу автоматизацию. "
-            "Напишите свой вопрос."
-        )
 
 
 @dp.message(Command("reload"))
@@ -378,8 +422,111 @@ async def cmd_close(m: Message) -> None:
     await m.answer(f"✅ Заявка {pid} закрыта.")
 
 
-@dp.message(F.chat.id == OWNER_ID)
+def control_kb(chat_id: int) -> InlineKeyboardMarkup:
+    """Кнопки управления ботом."""
+    paused = store.is_paused(chat_id)
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="▶️ Включить" if paused else "⏸ Стоп (этот чат)",
+                callback_data="resume_chat" if paused else "pause_chat",
+            )
+        ],
+        [
+            InlineKeyboardButton(text="⏸ Стоп везде", callback_data="pause_all"),
+            InlineKeyboardButton(text="▶️ Включить везде", callback_data="resume_all"),
+        ],
+        [InlineKeyboardButton(text="📊 Статус", callback_data="status")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("stop"))
+async def cmd_stop(m: Message) -> None:
+    """Стоп: /stop — в этом чате, /stop all — везде."""
+    if not is_owner(m):
+        return
+    arg = (m.text or "").split()
+    if len(arg) > 1 and arg[1].lower() == "all":
+        store.pause(None)
+        await m.answer("⛔ Бот <b>остановлен везде</b>. Включить: /start", parse_mode="HTML")
+    else:
+        store.pause(m.chat.id)
+        await m.answer(
+            "⏸ Бот <b>на паузе в этом чате</b>. Включить: /start",
+            parse_mode="HTML",
+        )
+
+
+@dp.message(Command("start"))
+async def cmd_start(m: Message) -> None:
+    if OWNER_ID == 0:
+        await m.answer(
+            f"Твой Telegram ID: <code>{m.chat.id}</code>", parse_mode="HTML"
+        )
+        return
+    if is_owner(m):
+        store.resume(m.chat.id)
+        await m.answer(
+            "▶️ <b>Бот включён в этом чате.</b>\n\n" + store.status_text(),
+            parse_mode="HTML",
+            reply_markup=control_kb(m.chat.id),
+        )
+    else:
+        await m.answer(
+            "Здравствуйте! 👋 Отвечу на вопросы про AmoCRM. "
+            "Если что-то не работает — опишите проблему или пришлите скриншот."
+        )
+
+
+@dp.message(Command("control", "menu", "bot"))
+async def cmd_control(m: Message) -> None:
+    if not is_owner(m):
+        return
+    await m.answer(
+        "🎛 <b>Управление ботом</b>\n\n" + store.status_text(),
+        parse_mode="HTML",
+        reply_markup=control_kb(m.chat.id),
+    )
+
+
+@dp.callback_query()
+async def on_control(cq: CallbackQuery) -> None:
+    if cq.from_user.id != OWNER_ID:
+        await cq.answer("Управлять может только владелец.")
+        return
+    data = cq.data or ""
+    if data == "pause_chat":
+        store.pause(cq.message.chat.id)
+        txt = "⏸ Бот остановлен в этом чате."
+    elif data == "resume_chat":
+        store.resume(cq.message.chat.id)
+        txt = "▶️ Бот включён в этом чате."
+    elif data == "pause_all":
+        store.pause(None)
+        txt = "⛔ Бот остановлен везде."
+    elif data == "resume_all":
+        store.resume(None)
+        txt = "▶️ Бот включён везде."
+    elif data == "status":
+        txt = store.status_text()
+    else:
+        await cq.answer()
+        return
+    try:
+        await cq.message.edit_text(
+            f"🎛 <b>Управление ботом</b>\n\n{txt}",
+            parse_mode="HTML",
+            reply_markup=control_kb(cq.message.chat.id),
+        )
+    except Exception:  # noqa: BLE001 — текст мог не измениться
+        pass
+    await cq.answer("Готово")
+
+
+@dp.message(F.chat.id == OWNER_ID, F.chat.type == "private")
 async def owner_message(m: Message) -> None:
+    """Личка владельца: ответ на уведомление пересылается клиенту."""
     if not m.text or m.text.startswith("/"):
         return
     entry = None
@@ -388,14 +535,7 @@ async def owner_message(m: Message) -> None:
     if entry is None and len(store.items) == 1:
         entry = store.items[0]
     if entry is None:
-        if store.items:
-            await m.answer(
-                "Открыто несколько вопросов — ответь <b>реплаем</b> на нужный.",
-                parse_mode="HTML",
-            )
-        else:
-            await m.answer("Сейчас нет открытых вопросов от клиентов.")
-        return
+        return  # просто сообщение в личку — не мешаем
     try:
         await bot.send_message(entry["client_chat_id"], m.text)
         await m.answer("✅ Ответ переслан клиенту.")
@@ -464,7 +604,7 @@ async def _forward_media(m: Message, kind: str) -> None:
 
 @dp.message(F.photo)
 async def handle_photo(m: Message) -> None:
-    if not should_answer(m):
+    if not should_answer(m) or store.is_paused(m.chat.id):
         return
     await _forward_media(m, "🖼 СКРИНШОТ")
     await m.answer("Спасибо! Скриншот получил и передал специалисту. 🙏")
@@ -472,7 +612,7 @@ async def handle_photo(m: Message) -> None:
 
 @dp.message(F.video | F.animation | F.video_note)
 async def handle_video(m: Message) -> None:
-    if not should_answer(m):
+    if not should_answer(m) or store.is_paused(m.chat.id):
         return
     await _forward_media(m, "🎥 ВИДЕО")
     await m.answer("Спасибо! Видео получил и передал специалисту. 🙏")
@@ -480,7 +620,7 @@ async def handle_video(m: Message) -> None:
 
 @dp.message(F.voice | F.audio)
 async def handle_voice(m: Message) -> None:
-    if not should_answer(m):
+    if not should_answer(m) or store.is_paused(m.chat.id):
         return
     await _forward_media(m, "🎤 ГОЛОСОВОЕ")
     await m.answer("Спасибо! Получил и передал специалисту. 🙏")
@@ -488,7 +628,7 @@ async def handle_voice(m: Message) -> None:
 
 @dp.message(F.document)
 async def handle_document(m: Message) -> None:
-    if not should_answer(m):
+    if not should_answer(m) or store.is_paused(m.chat.id):
         return
     await _forward_media(m, "📎 ФАЙЛ")
     await m.answer("Спасибо! Файл получил и передал специалисту. 🙏")
@@ -497,6 +637,12 @@ async def handle_document(m: Message) -> None:
 @dp.message()
 async def handle_client(m: Message) -> None:
     if not should_answer(m):
+        return
+    # Пауза: бот молчит, пока владелец не включит /start
+    if store.is_paused(m.chat.id):
+        return
+    # В группах: не реагируем на «ок», «спасибо» и короткие реплики.
+    if m.chat.type in ("group", "supergroup") and not is_meaningful(m):
         return
     question = clean_question(m)
     if not question:
