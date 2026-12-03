@@ -252,6 +252,23 @@ class Pending:
 # ---------------- бот ----------------
 bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
+
+
+async def _log_every_update(handler, event, data):
+    """Логирует КАЖДЫЙ апдейт до фильтров."""
+    try:
+        msg = getattr(event, "message", None)
+        if msg is not None:
+            log.info("!!UPDATE message chat=%s type=%s text=%r",
+                     msg.chat.id, msg.chat.type, (msg.text or "")[:80])
+        else:
+            log.info("!!UPDATE %s", type(event).__name__)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("log update failed: %s", exc)
+    return await handler(event, data)
+
+
+dp.update.outer_middleware(_log_every_update)
 client = AsyncOpenAI(api_key=AI_KEY, base_url=AI_BASE_URL)
 
 KB: list[dict] = []
