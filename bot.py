@@ -280,7 +280,12 @@ bot_id = 0
 
 
 def is_owner(m: Message) -> bool:
-    return OWNER_ID != 0 and m.chat.id == OWNER_ID
+    """Владелец — по автору сообщения (работает и в группах)."""
+    if OWNER_ID == 0:
+        return False
+    if m.from_user and m.from_user.id == OWNER_ID:
+        return True
+    return m.chat.id == OWNER_ID
 
 
 def is_mentioned(m: Message) -> bool:
@@ -441,6 +446,22 @@ async def cmd_close(m: Message) -> None:
     await m.answer(f"✅ Заявка {pid} закрыта.")
 
 
+async def _reply_owner(m: Message, text: str) -> None:
+    """Ответ владельцу: в личке — там же, в группе — в личку (клиенты не видят)."""
+    if m.chat.type == "private":
+        await m.answer(text, parse_mode="HTML")
+    else:
+        try:
+            await bot.send_message(OWNER_ID, text, parse_mode="HTML")
+            # тихо удаляем команду владельца из группы, если можем
+            try:
+                await m.delete()
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Не смог ответить владельцу: %s", exc)
+
+
 def control_kb(chat_id: int) -> InlineKeyboardMarkup:
     """Кнопки управления ботом."""
     paused = store.is_paused(chat_id)
@@ -468,13 +489,11 @@ async def cmd_stop(m: Message) -> None:
     arg = (m.text or "").split()
     if len(arg) > 1 and arg[1].lower() == "all":
         store.pause(None)
-        await m.answer("⛔ Бот <b>остановлен везде</b>. Включить: /start", parse_mode="HTML")
-    else:
-        store.pause(m.chat.id)
-        await m.answer(
-            "⏸ Бот <b>на паузе в этом чате</b>. Включить: /start",
-            parse_mode="HTML",
-        )
+        await _reply_owner(m, "⛔ Бот <b>остановлен во всех чатах</b>.\nВключить: /start")
+        return
+    store.pause(m.chat.id)
+    where = "в этом чате" if m.chat.type != "private" else "в личке"
+    await _reply_owner(m, f"⏸ Бот <b>на паузе {where}</b>.\nВключить: /start")
 
 
 @dp.message(Command("start"))
@@ -486,16 +505,34 @@ async def cmd_start(m: Message) -> None:
         return
     if is_owner(m):
         store.resume(m.chat.id)
-        await m.answer(
-            "▶️ <b>Бот включён в этом чате.</b>\n\n" + store.status_text(),
-            parse_mode="HTML",
-            reply_markup=control_kb(m.chat.id),
-        )
+        if m.chat.type == "private":
+            await m.answer(
+                "▶️ <b>Бот включён.</b>\n\n" + store.status_text(),
+                parse_mode="HTML",
+                reply_markup=control_kb(m.chat.id),
+            )
+        else:
+            await _reply_owner(
+                m, f"▶️ <b>Бот включён в чате</b> «{html.escape(str(m.chat.title or m.chat.id))}»"
+            )
     else:
         await m.answer(
             "Здравствуйте! 👋 Отвечу на вопросы про AmoCRM. "
             "Если что-то не работает — опишите проблему или пришлите скриншот."
         )
+
+
+@dp.message(Command("status"))
+async def cmd_status(m: Message) -> None:
+    if not is_owner(m):
+        return
+    lines = [store.status_text()]
+    if store.paused_chats:
+        lines.append("")
+        lines.append("На паузе:")
+        for cid in store.paused_chats:
+            lines.append(f"  • <code>{cid}</code>")
+    await _reply_owner(m, "\n".join(lines))
 
 
 @dp.message(Command("control", "menu", "bot"))
