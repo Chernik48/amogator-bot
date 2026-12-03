@@ -636,13 +636,14 @@ async def handle_document(m: Message) -> None:
 
 @dp.message()
 async def handle_client(m: Message) -> None:
+    log.info("Входящее: chat=%s type=%s from=%s text=%r",
+             m.chat.id, m.chat.type,
+             m.from_user.id if m.from_user else "?", (m.text or "")[:80])
     if not should_answer(m):
         return
     # Пауза: бот молчит, пока владелец не включит /start
     if store.is_paused(m.chat.id):
-        return
-    # В группах: не реагируем на «ок», «спасибо» и короткие реплики.
-    if m.chat.type in ("group", "supergroup") and not is_meaningful(m):
+        log.info("  → на паузе")
         return
     question = clean_question(m)
     if not question:
@@ -656,6 +657,7 @@ async def handle_client(m: Message) -> None:
 
     # Пробуем ответить сами по базе знаний (AmoCRM, портал, разделы поддержки).
     answer = await get_answer(question)
+    log.info("  → ответ есть: %s", bool(answer))
     if answer:
         await m.answer(answer)
         return
