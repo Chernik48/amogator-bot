@@ -42,15 +42,38 @@ MIN_SCORE = float(os.getenv("MIN_SCORE", "1.5"))
 KB_DIR = Path(os.getenv("KB_DIR", "knowledge_base"))
 STATE_FILE = Path(os.getenv("STATE_FILE", "storage/pending.json"))
 
-SYSTEM_PROMPT = (
-    "Ты — специалист поддержки компании, которая внедряет и автоматизирует AmoCRM. "
-    "Отвечай на русском языке кратко, дружелюбно и по делу. "
-    "Отвечай ТОЛЬКО на основе переданных материалов. "
-    "Если в материалах нет точного ответа — верни ровно одно слово: НЕ_ЗНАЮ. "
-    "Не выдумывай цены, сроки, ссылки и контакты. "
-    "Не упоминай «базу знаний», «материалы», «переданные данные» и то, что ты ИИ. "
-    "Говори от лица компании простыми словами, как живой сотрудник."
+INSTRUCTIONS_FILE = Path(os.getenv("INSTRUCTIONS_FILE", "instructions.txt"))
+
+
+def _load_instructions() -> str:
+    """Читает системную инструкцию из файла."""
+    try:
+        if INSTRUCTIONS_FILE.exists():
+            txt = INSTRUCTIONS_FILE.read_text(encoding="utf-8").strip()
+            if txt:
+                return txt
+    except OSError as exc:
+        log.warning("Не удалось прочитать инструкцию: %s", exc)
+    return ""
+
+
+BASE_RULES = (
+    "\n\n---\n"
+    "Правила вывода (важнее всего остального):\n"
+    "1. Отвечай клиенту на русском, кратко и по делу, от лица компании («мы»).\n"
+    "2. Никогда не показывай клиенту служебные уведомления, внутренние рекомендации, "
+    "названия подобранных виджетов (если клиент их не называл сам), ссылки на них, "
+    "себестоимость и партнёрские условия.\n"
+    "3. Не выдумывай цены, сроки, ссылки, данные и статусы.\n"
+    "4. Если для ответа не хватает фактов из базы знаний или инструкции — "
+    "верни ровно одно слово: НЕ_ЗНАЮ\n"
+    "5. Не упоминай «базу знаний», «материалы» и то, что ты ИИ."
 )
+
+
+def build_system_prompt() -> str:
+    parts = [p for p in (_load_instructions(),) if p]
+    return "\n\n".join(parts) + BASE_RULES
 
 STOP = {
     "и", "в", "во", "не", "что", "он", "на", "я", "с", "со", "как", "а", "то",
@@ -347,12 +370,13 @@ def clean_question(m: Message) -> str:
 
 
 async def ask_ai(question: str, context: str) -> str | None:
+    system_prompt = build_system_prompt()
     try:
         resp = await client.chat.completions.create(
             model=AI_MODEL,
             temperature=0.2,
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
                     "content": (
